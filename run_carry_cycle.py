@@ -356,6 +356,19 @@ def funding_view(decisions, snap, cfg) -> Dict[str, Dict]:
     return out
 
 
+def earn_text(name: str, o: Dict) -> str:
+    """The Telegram line of one Easy Earn order (a trading order's format, with
+    side and symbol, means nothing for Earn)."""
+    req = o.get("request") or {}
+    kind, amount = req.get("orderType"), req.get("amount")
+    if o.get("outcome") == "failed":
+        return f"⚠️ {name} EARN: {kind} {amount} USDT FAILED: {o.get('error')}"
+    if kind == "Redeem":
+        why = f" for the {o['symbol']} entry" if o.get("symbol") else ""
+        return f"💰 {name} EARN: {amount} USDT ← Easy Earn (Redeem{why})"
+    return f"💰 {name} EARN: {amount} USDT → Easy Earn (Stake: idle USDT back to Earn)"
+
+
 def notify_cycle(rec: Dict, notifier) -> None:
     from heartbeat import CARRY_BLOCKING_CODES, _is_blocking_code
     blocking = sorted({c for c in (_is_blocking_code(a, CARRY_BLOCKING_CODES)
@@ -383,7 +396,9 @@ def notify_cycle(rec: Dict, notifier) -> None:
                      confirm=STATE_CONFIRM_CYCLES)
     if not rec.get("dry_run"):
         for o in rec.get("orders", []):
-            if o.get("filled"):
+            if o.get("leg") == "earn":
+                notifier.event(earn_text(name, o))
+            elif o.get("filled"):
                 req = o.get("request") or {}
                 notifier.event(f"✅ {name} ORDER {req.get('category')} {req.get('side')} "
                                f"{o.get('filled')} {req.get('symbol')} @ {o.get('avg_price')} "
