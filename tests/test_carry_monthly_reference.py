@@ -1,5 +1,5 @@
 """The monthly measurement's reference coins (30/10): LINKUSDT, HBARUSDT,
-DOGEUSDT, NEARUSDT — measured for reference only, never in SYMBOLS.
+DOGEUSDT, NEARUSDT, and ZROUSDT (23/12) — measured for reference only, never in SYMBOLS.
 
 Each gets the altcoin GO of tools/carry_alt_calibrate.py (§13.10
 eligibility, then the §2 criteria with the thresholds of config/carry.yaml).
@@ -26,13 +26,14 @@ TIMES = [t for t, _ in DATA["symbols"]["ETHUSDT"]["funding"]]
 
 
 class PublicClient:
-    """Public Bybit data for the four coins: LINK pays a steady 0.03 % / 8 h
-    (GO), DOGE 0.001 % (NO-GO), HBAR is not UTA collateral, NEAR's perp
+    """Public Bybit data for the five coins: LINK pays a steady 0.03 % / 8 h
+    (GO), DOGE and ZRO 0.001 % (NO-GO), HBAR is not UTA collateral, NEAR's perp
     cannot be read."""
-    rates = {"LINKUSDT": 0.0003, "DOGEUSDT": 0.00001, "HBARUSDT": 0.0003, "NEARUSDT": 0.0003}
+    rates = {"LINKUSDT": 0.0003, "DOGEUSDT": 0.00001, "HBARUSDT": 0.0003, "NEARUSDT": 0.0003,
+             "ZROUSDT": 0.00001}
 
     def get_collateral_ratios(self):
-        return {"LINK": 0.8, "DOGE": 0.8, "NEAR": 0.7}
+        return {"LINK": 0.8, "DOGE": 0.8, "NEAR": 0.7, "ZRO": 0.7}
 
     def get_instrument(self, category, symbol):
         if symbol == "NEARUSDT":
@@ -52,8 +53,8 @@ def measured():
     return ref, cm.measure_reference(ref, DATA["layer_a"]["points"], CFG)
 
 
-def test_the_four_reference_coins_are_never_in_symbols():
-    assert cm.REFERENCE_SYMBOLS == ("LINKUSDT", "HBARUSDT", "DOGEUSDT", "NEARUSDT")
+def test_the_reference_coins_are_never_in_symbols():
+    assert cm.REFERENCE_SYMBOLS == ("LINKUSDT", "HBARUSDT", "DOGEUSDT", "NEARUSDT", "ZROUSDT")
     assert not set(cm.REFERENCE_SYMBOLS) & set(CFG["SYMBOLS"])
 
 
@@ -66,6 +67,7 @@ def test_each_coin_gets_a_result():
     assert res["HBARUSDT"] == {"go": False, "status": "excluded", "reason": "not UTA collateral"}
     assert res["NEARUSDT"]["status"] == "excluded"
     assert "perp instrument unreadable" in res["NEARUSDT"]["reason"]
+    assert res["ZROUSDT"]["go"] is False and res["ZROUSDT"]["status"] == "measured"
 
 
 def test_a_coin_that_raises_is_reported_unreadable_not_dropped():
@@ -89,6 +91,7 @@ def test_one_telegram_line_per_coin():
     assert lines[1] == "  HBARUSDT: NO-GO — excluded: not UTA collateral"
     assert lines[2].startswith("  DOGEUSDT: NO-GO — excess over Earn ") and "(fails:" in lines[2]
     assert lines[3].startswith("  NEARUSDT: NO-GO — excluded: perp instrument unreadable")
+    assert lines[4].startswith("  ZROUSDT: NO-GO — excess over Earn ")
 
 
 @pytest.mark.parametrize("month,prev", [("2026-11", "2026-10"), ("2027-01", "2026-12")])

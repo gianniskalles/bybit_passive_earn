@@ -9,8 +9,8 @@ config/carry.yaml and the layer A APR history, then:
   2. replays the SHIPPED thresholds of config/carry.yaml on the same data
      (decide.py through carry/backtest.py, basis/spread off as in the
      calibration: funding history has no order book);
-  3. measures the REFERENCE coins (30/10: LINK, HBAR, DOGE, NEAR) — for
-     reference only, never in SYMBOLS: each gets the altcoin GO of
+  3. measures the REFERENCE coins (30/10: LINK, HBAR, DOGE, NEAR;
+     23/12: ZRO) — for reference only, never in SYMBOLS: each gets the altcoin GO of
      tools/carry_alt_calibrate.py (eligibility of §13.10, then the §2
      criteria with the thresholds of config/carry.yaml), one line each in
      the report;
@@ -51,7 +51,7 @@ from carry import config as cc  # noqa: E402
 from tools import carry_calibrate  # noqa: E402
 
 # Measured every month for reference; never traded (not in SYMBOLS).
-REFERENCE_SYMBOLS = ("LINKUSDT", "HBARUSDT", "DOGEUSDT", "NEARUSDT")
+REFERENCE_SYMBOLS = ("LINKUSDT", "HBARUSDT", "DOGEUSDT", "NEARUSDT", "ZROUSDT")
 
 
 def shipped_params(cfg: Dict):
