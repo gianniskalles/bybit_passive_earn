@@ -235,6 +235,12 @@ tail -n 1 /opt/hermes/logs/carry/$(date -u +%F).jsonl | $PY -m json.tool | head 
    - **Χωρίς Withdraw, χωρίς Transfer**, χωρίς τίποτα άλλο.
    - IP restriction: **μόνο η IP του VPS**.
    - Δεν είναι το κλειδί του yield rotation (κεντρικός λογαριασμός).
+   - **Χωρίς δεσμευμένη IP το κλειδί λήγει σε 90 ημέρες** και δουλεύει από
+     οπουδήποτε. Λήγει και με δεσμευμένη IP, αν αλλάξει ο κωδικός του
+     λογαριασμού. Έλεγχος (μόνο ανάγνωση, ο Hermes):
+     `sudo -u hermes env HOME=/opt/hermes $PY $REPO/deploy/preflight.py carry-key`
+     → `OK`. Το ίδιο ελέγχουν η ημερήσια σύνοψη (ξεχωριστό μήνυμα 🔑 αν κάτι
+     δεν πάει καλά) και το `/live enable`, που τότε αρνείται.
 8. **Κεφάλαιο, μόνο πριν από το live.** Μεταφορά 100 USDT
    (`TOTAL_CAPITAL_CAP_USD`) από τον κεντρικό λογαριασμό στο Unified Trading
    του subaccount. Το κλειδί δεν μπορεί να κάνει transfer. Κανένα ETH ή άλλο
@@ -482,6 +488,8 @@ deploy, οι παλιές γραμμές paper φεύγουν από το live l
 - δεν τρέχει ο επιβλεπόμενος κύκλος·
 - το risk state είναι NORMAL, χωρίς CARRY_HOLD·
 - Cross Margin, ETH collateral On, θέσεις και Earn αναγνώσιμα·
+- το κλειδί: δεσμευμένη IP, κλειδί subaccount, Read-Write, χωρίς Withdraw
+  και Transfer·
 - το carry είναι FLAT (exchange και live book).
 
 **Το όριο κεφαλαίου.** Υπογράφεται μέσα στον διακόπτη. Μια μεταγενέστερη

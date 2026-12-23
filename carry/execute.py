@@ -18,13 +18,17 @@ quantity in the orderbook read now, and Market (with an alert) when the book
 cannot be read or the limit has not sold it all by LEG_TIMEOUT_S.
 
 Every order (R23, R24): a deterministic orderLinkId per cycle, action, leg
-and attempt. A send that fails WITHOUT an answer (timeout, HTTP error) is
+and attempt. A send that fails WITHOUT an answer (timeout, HTTP error), or
+with one that does not say whether it was placed (RET_FATE_UNKNOWN), is
 looked up by orderLinkId before anything else; if it does not exist it is
 resent with the SAME orderLinkId (Bybit refuses a duplicate). A spot order
 whose fate is still unknown at the deadline is journaled in the book
 (pending_spot) and resolved by resolve_pending() next cycle; the plan
 refuses entries for the symbol until then. A perp needs no journal: its
 position is read from Bybit every cycle.
+
+An exit or a trim closes the perp only for the spot that was sold: spot that
+did not sell keeps its hedge (HEDGE_KEPT) and the next cycle tries again.
 
 Only the book's spot quantity is ever sold (decision 13.14: foreign coins
 are never traded). DRY_RUN: execute_plan refuses a live exchange, and
@@ -50,7 +54,11 @@ TERMINAL = frozenset({"Filled", "PartiallyFilledCanceled", "Cancelled", "Rejecte
                       "Deactivated"})
 ESCALATE = "NO_NEW_POSITIONS"
 RET_NOTHING_TO_REDUCE = 110017     # Bybit: reduce-only, but the position is zero
-RET_DUPLICATE_LINK = 110072        # Bybit: orderLinkId already used
+# Bybit: orderLinkId already used (derivatives, spot) — the order exists.
+RET_DUPLICATE_LINK = frozenset({110072, 170141})
+# Bybit answered, but the order may have been placed: Server Timeout, Server
+# error, backend timeout, Order creation timeout. Looked up like no answer.
+RET_FATE_UNKNOWN = frozenset({10000, 10016, 170007, 170146}) | RET_DUPLICATE_LINK
 
 
 class DryRunRefused(RuntimeError):
@@ -159,10 +167,14 @@ def fee_in_base(order: Dict, base: str) -> Tuple[float, bool]:
 def execute_plan(plan: Plan, snap: Snapshot, cfg: Mapping, risk_state: str,
                  book: Mapping[str, SymbolBook], cycle_id: str, exchange,
                  clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep) -> ExecResult:
+                 sleep: Callable[[float], None] = time.sleep,
+                 persist: Optional[Callable[[Mapping[str, SymbolBook]], None]] = None
+                 ) -> ExecResult:
+    """persist(book): called at every change of the book, so that a cycle
+    that dies after an order has still recorded it."""
     if cfg["DRY_RUN"] and getattr(exchange, "live", True):
         raise DryRunRefused("DRY_RUN is true: the live exchange is never used (paper only)")
-    run = _Run(snap, cfg, risk_state, book, plan, cycle_id, exchange, clock, sleep)
+    run = _Run(snap, cfg, risk_state, book, plan, cycle_id, exchange, clock, sleep, persist)
     for i, a in enumerate(plan.actions):
         if not cs.is_allowed(risk_state, a.kind):
             run.alerts.append(f"CRITICAL: {a.kind} {a.symbol} not allowed in {risk_state}; "
@@ -179,7 +191,8 @@ def execute_plan(plan: Plan, snap: Snapshot, cfg: Mapping, risk_state: str,
 
 
 class _Run:
-    def __init__(self, snap, cfg, state, book, plan, cycle_id, exchange, clock, sleep):
+    def __init__(self, snap, cfg, state, book, plan, cycle_id, exchange, clock, sleep,
+                 persist=None):
         self.snap, self.cfg, self.state, self.cycle_id = snap, cfg, state, cycle_id
         self.x, self.clock, self.sleep = exchange, clock, sleep
         self.timeout = float(cfg["LEG_TIMEOUT_S"])
@@ -190,6 +203,7 @@ class _Run:
         self.orders: List[Dict] = []
         self.escalate: Optional[str] = None
         self.now = snap.taken_ms
+        self.persist = persist
 
     # ---- bookkeeping -------------------------------------------------------------------
     def sb(self, sym) -> SymbolBook:
@@ -198,6 +212,11 @@ class _Run:
     def put(self, sym, sb: SymbolBook) -> None:
         self.book[sym] = sb
         self.updates[sym] = sb
+        if self.persist is not None:
+            try:
+                self.persist(self.book)
+            except OSError as e:                # keep going: a hedge matters more
+                self.alerts.append(f"CRITICAL: BOOK_NOT_SAVED: {sym}: {e}")
 
     def settle(self, sym, sb: SymbolBook) -> None:
         """Both legs gone -> FLAT, keeping what outlives a position (the dust
@@ -221,15 +240,18 @@ class _Run:
         cat, link = body["category"], body["orderLinkId"]
         sent = False
         error = None
+        refused: Optional[Outcome] = None      # a resend's refusal, until looked up
         try:
             self.x.create_order(req)
             sent = True
         except BybitAPIError as e:
-            if e.ret_code is not None:                         # Bybit answered: not placed
+            if e.ret_code is not None and e.ret_code not in RET_FATE_UNKNOWN:
+                # Bybit answered: not placed
                 out = Outcome("rejected", error=str(e), ret_code=e.ret_code)
                 rec(out)
                 return out
-            error = str(e)                                     # no answer: look it up (R23)
+            error = str(e)                                     # fate unknown: look it up (R23)
+            sent = e.ret_code in RET_DUPLICATE_LINK
         while True:
             try:
                 o = self.x.find_order(cat, link)
@@ -241,19 +263,21 @@ class _Run:
                 out = Outcome("done", float(o.get("cumExecQty") or 0.0), o)
                 rec(out)
                 return out
+            if o is None and readable and refused is not None:
+                rec(refused)
+                return refused
             if o is None and readable and not sent:
                 try:                                           # never arrived: same link (R24)
                     self.x.create_order(req)
                     sent = True
                 except BybitAPIError as e:
-                    if e.ret_code == RET_DUPLICATE_LINK:                   # duplicate: it does exist
+                    error = str(e)
+                    if e.ret_code in RET_DUPLICATE_LINK:       # duplicate: it does exist
                         sent = True
-                    elif e.ret_code is not None:
-                        out = Outcome("rejected", error=str(e), ret_code=e.ret_code)
-                        rec(out)
-                        return out
-                    else:
-                        error = str(e)
+                    elif e.ret_code is not None and e.ret_code not in RET_FATE_UNKNOWN:
+                        # Refused now — perhaps because the first send did fill
+                        # (no balance left): believed only after one more look.
+                        refused = Outcome("rejected", error=str(e), ret_code=e.ret_code)
             if self.clock() >= deadline:
                 out = Outcome("unknown", error=error)
                 rec(out)
@@ -293,7 +317,7 @@ class _Run:
             self.enter(i, a)
         elif a.kind in ("EXIT", "REBALANCE_TOWARD_NEUTRAL", "TRIM"):
             self.reduce(i, a)
-        elif a.kind in ("EARN_REDEEM_FOR_ENTRY", "EARN_RETURN"):
+        elif a.kind in ("EARN_REDEEM_FOR_ENTRY", "EARN_REDEEM_FOR_MARGIN", "EARN_RETURN"):
             self.earn(i, a)
         else:
             self.alerts.append(f"CRITICAL: unknown action {a.kind}; not executed")
@@ -420,6 +444,7 @@ class _Run:
             return
         sb = self.sb(sym)
         pos = self.snap.positions.get(sym)
+        unsold = 0.0                            # spot this action meant to sell and did not
         for leg in a.legs:
             if leg == "spot":
                 want = a.spot_qty or 0.0
@@ -428,6 +453,7 @@ class _Run:
                                        f"book holds {sb.spot_qty}; foreign coins are never sold")
                     want = sb.spot_qty
                 sold = self.sell_spot(i, sym, want, m)
+                unsold = max(0.0, sub(want, sold))
                 sb = replace(self.sb(sym), spot_qty=max(0.0, sub(self.sb(sym).spot_qty, sold)))
                 self.put(sym, sb)
             elif leg == "perp":
@@ -438,6 +464,11 @@ class _Run:
                     qty = pos.size
                 else:
                     qty = sb.perp_qty                           # positions unreadable: the book
+                keep = min(qty, floor_to(unsold, m.perp.qty_step)) if side == "Buy" else 0.0
+                if keep > 0:
+                    self.alerts.append(f"CRITICAL: HEDGE_KEPT: {sym} {unsold} spot not sold; "
+                                       f"{keep} of the short kept against it, retried next cycle")
+                    qty = sub(qty, keep)
                 if qty <= 0:
                     continue
                 closed, ok = self.close_perp(i, sym, side, qty, m)
@@ -540,7 +571,7 @@ class _Run:
             self.alerts.append(f"CRITICAL: {a.kind} with coin {a.coin!r}; only USDT goes to "
                                f"Earn (the spot leg never does)")
             return
-        order_type = "Redeem" if a.kind == "EARN_REDEEM_FOR_ENTRY" else "Stake"
+        order_type = "Stake" if a.kind == "EARN_RETURN" else "Redeem"
         link = a.order_link_id or link_id(self.cycle_id, f"{i}E", "USDT")
         try:
             if self.x.get_earn_orders(link):

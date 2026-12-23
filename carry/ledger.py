@@ -39,7 +39,8 @@ def split_legacy_paper(log_dir: Path) -> int:
     moved = 0
     for path in sorted((Path(log_dir) / "ledger").glob("carry_ledger_*.jsonl")):
         keep, paper = [], []
-        for line in path.read_text().splitlines():
+        # Bytes a crash damaged survive the rewrite as they are.
+        for line in path.read_text(errors="surrogateescape").splitlines():
             try:
                 row = json.loads(line)
             except ValueError:
@@ -54,7 +55,7 @@ def split_legacy_paper(log_dir: Path) -> int:
         with dest.open("a") as f:
             f.write("\n".join(paper) + "\n")
         tmp = path.with_suffix(".jsonl.tmp")
-        tmp.write_text("".join(line + "\n" for line in keep))
+        tmp.write_text("".join(line + "\n" for line in keep), errors="surrogateescape")
         tmp.replace(path)
         moved += len(paper)
     return moved
@@ -79,12 +80,15 @@ def write(log_dir: Path, events: Iterable[Dict], now_ms: int, cycle_id: str) -> 
 
 
 def read(log_dir: Path, since_ms: int = 0, until_ms: Optional[int] = None) -> List[Dict]:
+    """A line that is not a row (a crash cut it short) is skipped."""
     rows: List[Dict] = []
     for path in sorted((Path(log_dir) / "ledger").glob("carry_ledger_*.jsonl")):
-        for line in path.read_text().splitlines():
+        for line in path.read_text(errors="replace").splitlines():
             try:
                 r = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(r, dict):
                 continue
             ts = r.get("ts_ms", 0)
             if ts >= since_ms and (until_ms is None or ts <= until_ms):

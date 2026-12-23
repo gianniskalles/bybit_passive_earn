@@ -255,6 +255,10 @@ class CarryClient(CarryPublicClient):
 
     # ---- account --------------------------------------------------------------
 
+    def get_api_key_info(self) -> Dict:
+        """What the key that signs this call may do, its IPs and expiry."""
+        return self._request("GET", "/v5/user/query-api", {}, signed=True)
+
     def get_account_info(self) -> Dict:
         return self._request("GET", "/v5/account/info", {}, signed=True)
 

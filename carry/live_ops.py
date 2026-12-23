@@ -20,6 +20,7 @@ import risk_state
 import settings
 from carry import config as cc
 from carry import exposure as cx
+from carry import keycheck
 from carry import live
 from carry import risk
 from carry import snapshot as snapshot_mod
@@ -116,6 +117,7 @@ class LiveOps:
         if self.client is None:
             p.append("the carry API key is not set: the exchange cannot be read")
             return p
+        p.extend(keycheck.check(self.client, self.now_ms())[0])
         try:
             snap = self.snapshot_fn(self.client, dict(self.cfg, DRY_RUN=False),
                                     now_ms=self.now_ms(), private=True)

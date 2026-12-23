@@ -141,6 +141,17 @@ def build_carry_summary(log_dir: Path, state_file: Path, hold_file: Path, hmac_k
     return "\n".join(lines)
 
 
+def carry_key_report(env: Dict[str, str]):
+    """(problems, line) for the carry's API key; ([], None) without one."""
+    from carry import keycheck
+    from carry.client import CarryClient
+    key, secret = (env.get(k) for k in settings.carry_api_key_names(testnet_=False))
+    if not (key and secret) or settings.testnet():
+        return [], None
+    return keycheck.check(CarryClient(api_key=key, api_secret=secret, testnet=False),
+                          int(time.time() * 1000))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="daily Telegram summary")
     ap.add_argument("--system", choices=("yield", "carry"), default="yield")
@@ -153,8 +164,17 @@ def main(argv=None) -> int:
                                    else settings.default_log_dir() / "carry",
                                    settings.carry_risk_state_file(), settings.carry_hold_file(),
                                    env.get("HERMES_RISK_HMAC_KEY", ""))
+        problems, line = carry_key_report(env)
+        if line:
+            text += f"\nAPI key: {line}"
         print(text)
-        return 0 if Notifier(env, cfg).event(text) else 1
+        notifier = Notifier(env, cfg)
+        sent = notifier.event(text)
+        if problems:                    # its own message, every day until fixed
+            alert = "🔑 CARRY API KEY:\n- " + "\n- ".join(problems)
+            print(alert)
+            sent = notifier.event(alert) and sent
+        return 0 if sent else 1
     cfg = yaml.safe_load(settings.config_file().read_text()) or {}
     text = build_summary(Path(cfg.get("LOG_DIR") or settings.default_log_dir()),
                          settings.risk_state_file(), env.get("HERMES_RISK_HMAC_KEY", ""))

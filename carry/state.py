@@ -19,6 +19,8 @@ Actions (per cycle, per symbol):
   EXIT                         close both legs
   TRIM                         reduce both legs proportionally
   REBALANCE_TOWARD_NEUTRAL     reduce the larger leg towards the smaller
+  EARN_REDEEM_FOR_MARGIN       USDT from Easy Earn back into the UTA's buffer
+                               while a position is open
   EARN_RETURN                  put idle USDT back into Easy Earn (never the
                                margin buffer while a position is open — that
                                is a sizing rule, not a state rule)
@@ -35,7 +37,8 @@ import settings
 PROFILE = risk_state.CARRY_PROFILE
 STATES = ("NORMAL", "NO_NEW_POSITIONS", "UNWIND")
 
-RISK_REDUCING = frozenset({"EXIT", "TRIM", "REBALANCE_TOWARD_NEUTRAL", "EARN_RETURN"})
+RISK_REDUCING = frozenset({"EXIT", "TRIM", "REBALANCE_TOWARD_NEUTRAL", "EARN_RETURN",
+                           "EARN_REDEEM_FOR_MARGIN"})
 EXPOSURE_INCREASING = frozenset({"ENTER", "EARN_REDEEM_FOR_ENTRY",
                                  "REBALANCE_AWAY_FROM_NEUTRAL"})
 _PERMITTED = {

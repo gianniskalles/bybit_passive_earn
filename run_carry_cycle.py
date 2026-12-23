@@ -36,7 +36,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import risk_state
 import settings
@@ -45,7 +45,7 @@ from carry import adopt as adopt_req
 from carry import book as book_store
 from carry import config as cc
 from carry import execute as ex
-from carry import ledger, live, risk
+from carry import keycheck, ledger, live, risk
 from carry import snapshot as snapshot_mod
 from carry.paper import PaperExchange
 from carry.plan import FLAT, OPEN, plan_cycle
@@ -103,15 +103,24 @@ def public_tiers(client) -> Tuple[Optional[tuple], Optional[str]]:
         return None, f"{type(e).__name__}: {e}"
 
 
-def realized_funding_live(client, last_ms: Optional[int], now_ms: int) -> List[Dict]:
-    """Funding from the transaction log (type SETTLEMENT). Field meaning
-    (`change` > 0 = received) is UNVERIFIED until a testnet capture (§12)."""
+def realized_funding_live(client, last_ms: Optional[int], now_ms: int,
+                          booked: Optional[Iterable[Dict]] = ()) -> List[Dict]:
+    """Funding from the transaction log (type SETTLEMENT, `change` > 0 =
+    received; §12). Read with risk.FUNDING_OVERLAP_MS of overlap, minus what
+    the ledger (booked) already has: a settlement Bybit wrote late, or a read
+    that failed, is found by a later cycle. booked None (ledger unreadable) =
+    no overlap: nothing is booked twice. Bybit answers 7 days at most."""
     if last_ms is None:
         return []
-    rows = client.get_transaction_log(last_ms + 1, now_ms, "USDT", type_="SETTLEMENT")
-    return [{"type": "funding", "symbol": r.get("symbol"), "ts_ms": int(r.get("transactionTime")
+    start = last_ms + 1 if booked is None else min(last_ms + 1,
+                                                   now_ms - risk.FUNDING_OVERLAP_MS)
+    start = max(start, now_ms - 7 * risk.DAY_MS + 60_000)
+    done = {(r.get("symbol"), r.get("ts_ms")) for r in booked or () if r.get("type") == "funding"}
+    rows = client.get_transaction_log(start, now_ms, "USDT", type_="SETTLEMENT")
+    found = [{"type": "funding", "symbol": r.get("symbol"), "ts_ms": int(r.get("transactionTime")
                                                                       or now_ms),
              "amount": float(r.get("change") or 0.0), "source": "transaction_log"} for r in rows]
+    return [r for r in found if (r["symbol"], r["ts_ms"]) not in done]
 
 
 def _read_json(path: Path) -> Dict:
@@ -183,7 +192,9 @@ def run_cycle(cfg: Optional[Dict], env: Dict[str, str], client, *,
         print(f"[carry] could not write the cycle record: {e}", file=sys.stderr)
     if notifier is not None:
         notify_cycle(rec, notifier)
-    if rc == 0 and not any(a.startswith("CYCLE_CRASH") for a in alerts):
+    # No ping while the account cannot be read: the timer runs, the carry is blind.
+    if rc == 0 and not rec.get("account_unreadable") and \
+            not any(a.startswith("CYCLE_CRASH") for a in alerts):
         ping = risk.deadman_ping(env.get("DEADMAN_URL") or cfg.get("DEADMAN_URL"),
                                  opener=opener)
         if ping:
@@ -248,9 +259,24 @@ def _cycle(cfg, env, client, config_error, now, cycle_id, rec, alerts, snapshot_
     book, book_alert = book_store.load(book_file, key)
     if book_alert:
         alerts.append(book_alert)
+    # Before any order: can the book be written at all? A position nobody
+    # recorded is worse than no position; exits stay allowed.
+    try:
+        book_store.save(book_file, key, book, now)
+    except OSError as e:
+        alerts.append(f"CRITICAL: STATE_UNWRITABLE: {book_file}: {e}; no new positions")
+        state = stricter(state, "NO_NEW_POSITIONS")
+        rec["risk_state"] = state
     cycle_state = _read_json(settings.carry_cycle_file())
     last_ms = cycle_state.get("last_ms")
     events: List[Dict] = []
+    led_dir = ledger.home(log_dir, dry)
+    booked = None
+    if not dry:                         # before the orders: it must never cost an exit
+        try:
+            booked = ledger.read(led_dir, since_ms=now - 7 * risk.DAY_MS)
+        except OSError as e:
+            alerts.append(f"LEDGER_UNREADABLE: {led_dir}: {e}")
 
     # ---- exchange + snapshot ---------------------------------------------------------
     if dry:
@@ -274,11 +300,19 @@ def _cycle(cfg, env, client, config_error, now, cycle_id, rec, alerts, snapshot_
         alerts.extend(pend_alerts)
         snap = snapshot_fn(client, cfg, now_ms=now, private=True)
         try:
-            events.extend(realized_funding_live(client, last_ms, now))
+            events.extend(realized_funding_live(client, last_ms, now, booked))
         except BybitAPIError as e:
             alerts.append(f"FUNDING_LOG_UNREADABLE: {e}")
     rec["snapshot_errors"] = dict(snap.errors)
-    events.extend(risk.expected_funding(snap, book, last_ms))
+    unread = {} if dry else {k: snap.errors[k] for k in ("account", "earn", "orders")
+                             if k in snap.errors}
+    if unread:
+        alerts.append("ACCOUNT_UNREADABLE: " + "; ".join(f"{k}: {v}" for k, v in unread.items()))
+        rec["account_unreadable"] = {
+            "sections": sorted(unread),
+            "key_refused": any(keycheck.key_refused(v) for v in unread.values()),
+            "open": any(sb.status == OPEN for sb in book.values())}
+    events.extend(risk.expected_funding(snap, book, last_ms, booked))
 
     # ---- plan + execute ----------------------------------------------------------------
     request = adopt_req.read_request(settings.carry_adopt_file(), key, now)
@@ -293,7 +327,8 @@ def _cycle(cfg, env, client, config_error, now, cycle_id, rec, alerts, snapshot_
                        "tiered": snap.earn.tiered, "staked": snap.earn.staked}
     rec["actions"] = [a.__dict__ for a in plan.actions]
     result = ex.execute_plan(plan, snap, cfg, state, book, cycle_id, venue, clock=clock,
-                             sleep=sleep)
+                             sleep=sleep,
+                             persist=lambda b: book_store.save(book_file, key, b, now))
     alerts.extend(result.alerts)
     rec["orders"] = result.orders
     before = dict(book)
@@ -303,9 +338,16 @@ def _cycle(cfg, env, client, config_error, now, cycle_id, rec, alerts, snapshot_
         adopt_req.consume(settings.carry_adopt_file())
         rec["adopted"] = list(plan.adopted)
 
+    # The book first: whatever fails below, the position is on record.
+    try:
+        book_store.save(book_file, key, book, now)
+    except OSError as e:
+        alerts.append(f"CRITICAL: BOOK_NOT_SAVED: {book_file}: {e}")
+    if dry:
+        paper.save(settings.carry_paper_file())
+
     # ---- ledger, R36, escalations ---------------------------------------------------------
     events.extend(ledger.order_events(result.orders))
-    led_dir = ledger.home(log_dir, dry)
     moved = ledger.split_legacy_paper(log_dir)
     if moved:
         alerts.append(f"LEDGER_SPLIT: {moved} DRY_RUN row(s) moved from the live ledger to "
@@ -330,9 +372,7 @@ def _cycle(cfg, env, client, config_error, now, cycle_id, rec, alerts, snapshot_
         risk.write_hold(hold_file, "; ".join(reasons), now)
 
     # ---- persist -------------------------------------------------------------------------
-    book_store.save(book_file, key, book, now)
     if dry:
-        paper.save(settings.carry_paper_file())
         rec["paper"] = {"usdt": paper.s.usdt, "earn_staked": paper.s.earn_staked,
                         "coins": dict(paper.s.coins), "shorts": dict(paper.s.shorts)}
     _write_json(settings.carry_cycle_file(), {"last_ms": now, "cycle_id": cycle_id})
@@ -376,6 +416,25 @@ def notify_cycle(rec: Dict, notifier) -> None:
                      if unread else None,
                      f"🚨 {name} CRITICAL {rec.get('cycle_id')}: " + "; ".join(unread)[:1500],
                      resolved_text=f"✅ {name}: the position is readable again (or closed)")
+    # An account that cannot be read (an expired key among the reasons): at
+    # once with a position open or a refused key, else on the 2nd cycle.
+    blind = rec.get("account_unreadable")
+    at_once = bool(blind) and (blind["open"] or blind["key_refused"])
+    notifier.observe("carry_account", "ACCOUNT_UNREADABLE" if blind else None,
+                     f"🚨 {name} {rec.get('cycle_id')}: "
+                     + ("the API KEY is refused (expired, wrong IP or permissions). "
+                        if blind and blind["key_refused"] else "")
+                     + ("A POSITION IS OPEN and unsupervised. " if blind and blind["open"] else "")
+                     + "; ".join(a for a in rec.get("alerts", [])
+                                 if a.startswith("ACCOUNT_UNREADABLE"))[:1200],
+                     resolved_text=f"✅ {name}: the account is readable again",
+                     confirm=1 if at_once else STATE_CONFIRM_CYCLES)
+    # The margin buffer: at once, and again when Easy Earn cannot refill it.
+    low = next((a for a in rec.get("alerts", []) if a.startswith("BUFFER_LOW")), None)
+    notifier.observe("carry_buffer",
+                     None if low is None else
+                     "BUFFER_LOW EMPTY" if "nothing left" in low else "BUFFER_LOW",
+                     f"⚠️ {name} {low}", resolved_text=f"✅ {name}: the margin buffer is back (or the position closed)")
     state = rec.get("risk_state")
     notifier.observe("carry_risk_state", None if state == "NORMAL" else state,
                      f"⚠️ {name} RISK STATE {state}: no new positions",
