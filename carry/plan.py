@@ -24,7 +24,8 @@ Per symbol, in this order:
      symbol not Trading (R28), spot coin no longer active collateral (R12).
   3. Risk reductions: hedge drift > MAX_HEDGE_DRIFT_PCT -> rebalance TOWARD
      neutral; ADL rank >= ADL_RANK_REDUCE or MMR >= MMR_REDUCE -> TRIM both
-     legs by TRIM_FRACTION (R13, R15).
+     legs by TRIM_FRACTION (R13, R15); a position too small to halve on the
+     perp step (0.001 BTC) is closed instead.
   4. The funding decision (carry.decide.decide_symbol): EXIT / HOLD / ENTER /
      STAY_OUT, with its settlement window and hysteresis.
   5. Entry (decision 13.4): if the UTA lacks the USDT, EARN_REDEEM_FOR_ENTRY
@@ -33,7 +34,9 @@ Per symbol, in this order:
      conditions are gone is abandoned; its USDT goes back to Earn.
   6. Account level (decision 13.5): idle USDT back to Earn — never the
      USDT_BUFFER_USD while a position is open, never a non-USDT coin, never in
-     a cycle that also trades or waits for a redeem.
+     a cycle that also trades or waits for a redeem. The other way, while a
+     position is open: a USDT equity under BUFFER_REFILL_BELOW of the buffer is
+     refilled from Earn (EARN_REDEEM_FOR_MARGIN, allowed in every state).
 Every action is checked against carry/state.is_allowed before it is returned.
 
 Book transitions that need no exchange confirmation (REDEEMING started,
@@ -63,6 +66,10 @@ TRIM_FRACTION = 0.5
 # cycle, and after this many cycles in a row a controlled exit on the
 # book's quantities (spot sell, perp reduceOnly).
 UNREADABLE_EXIT_CYCLES = 6
+# While a position is open, a USDT equity under this share of USDT_BUFFER_USD
+# is refilled to the full buffer from Easy Earn (a rising price eats it: the
+# short's loss is USDT, the spot's gain is coin; below zero Bybit lends).
+BUFFER_REFILL_BELOW = 0.5
 ENTRY_PRICE_SLACK = 0.005          # USDT kept above the spot cost for price moves
 EARN_RETURN_MIN_USD = 1.0
 DAY_MS = 86_400_000
@@ -216,6 +223,8 @@ def plan_cycle(snap: Snapshot, cfg: Mapping, risk_state: str, book: Mapping[str,
             open_notional += pos.size * m.mark_price
     wallet_usdt = acct.balance("USDT").wallet if acct else 0.0
     committed_usdt = 0.0            # USDT this plan already spends on entries
+    buffer_kept = False             # an entry of this plan already sets the buffer aside
+    redeeming_usdt = 0.0            # USDT this plan already takes out of Earn
 
     for sym in symbols:
         sb = book.get(sym, SymbolBook())
@@ -306,6 +315,9 @@ def plan_cycle(snap: Snapshot, cfg: Mapping, risk_state: str, book: Mapping[str,
                           f"{base} beyond the book ({held} + dust {sb.dust_qty}); not traded, "
                           f"no entry")
             no_entry[sym] = no_entry.get(sym, ()) + ("foreign balance",)
+        # What an exit sells: with the wallet unreadable, the book's quantity
+        # (the exchange refuses what is not there; the short then stays).
+        sell_spot = (held if spot is None else spot) or None
         known = short_qty is not None and spot is not None
         if sb.status == OPEN and known:
             if short_qty == 0 and spot > dust:
@@ -336,8 +348,7 @@ def plan_cycle(snap: Snapshot, cfg: Mapping, risk_state: str, book: Mapping[str,
                     and not acct.collateral[base].active:
                 why = f"{base} is not active UTA collateral (R12)"
             if why:
-                actions.append(Action("EXIT", sym, why, legs=legs,
-                                      spot_qty=spot if spot else None))
+                actions.append(Action("EXIT", sym, why, legs=legs, spot_qty=sell_spot))
                 continue
 
             # ---- 3. risk reductions -------------------------------------------------
@@ -366,7 +377,13 @@ def plan_cycle(snap: Snapshot, cfg: Mapping, risk_state: str, book: Mapping[str,
                             "TRIM", sym, "ADL rank high" if adl_high else "margin reduce",
                             legs=("spot", "perp"), perp_qty=perp_trim,
                             spot_qty=_floor_to(min(perp_trim, spot), m.spot.qty_step)))
-                        continue
+                    else:
+                        alerts.append(f"TRIM_IMPOSSIBLE: {sym} short {short_qty} cannot be halved "
+                                      f"on the {m.perp.qty_step} step; closing it")
+                        actions.append(Action(
+                            "EXIT", sym, ("ADL rank high" if adl_high else "margin reduce")
+                            + ", too small to trim", legs=("spot", "perp"), spot_qty=spot))
+                    continue
 
         # ---- 4. funding decision -------------------------------------------------------
         if usable is None:
@@ -386,7 +403,7 @@ def plan_cycle(snap: Snapshot, cfg: Mapping, risk_state: str, book: Mapping[str,
         if in_pos:
             if d.action == "EXIT":
                 actions.append(Action("EXIT", sym, d.reason, legs=("spot", "perp"),
-                                      spot_qty=spot if spot else None))
+                                      spot_qty=sell_spot))
             continue
 
         # ---- 5. entry ---------------------------------------------------------------------
@@ -419,31 +436,54 @@ def plan_cycle(snap: Snapshot, cfg: Mapping, risk_state: str, book: Mapping[str,
         # The entry needs the spot cost (+ the buffer for a first position);
         # the slack is only added to what is redeemed, so that a price move
         # between the redeem and the entry is already paid for.
-        need = _required(size[2], open_notional, buffer, slack=False)
+        # The buffer is asked for once per plan, and also when a position is
+        # already open: the USDT in the UTA then IS its buffer, never spent.
+        reserve = 0.0 if buffer_kept else buffer
+        need = size[2] + reserve
         free = wallet_usdt - committed_usdt
         if free >= need:
             actions.append(Action("ENTER", sym, d.reason, legs=("perp", "spot"),
                                   perp_qty=size[0], spot_qty=size[1], usdt=size[2]))
             committed_usdt += need
+            buffer_kept = True
             open_notional += size[2]
             continue
         if redeemed:
             alerts.append(f"ENTRY_FUNDS_SHORT: {sym} redeem complete but {free:.2f} USDT < "
                           f"{need:.2f} needed now; redeeming the difference")
-        amount = _ceil_to(_required(size[2], open_notional, buffer) - max(free, 0.0), 0.01)
-        if earn is None or earn.staked < amount:
-            no_entry[sym] += (f"not enough USDT in Earn ({earn.staked if earn else '?'} < {amount})",)
+        want = size[2] * (1 + ENTRY_PRICE_SLACK) + reserve
+        amount = _ceil_to(want - max(free, 0.0), 0.01)
+        left = earn.staked - redeeming_usdt if earn else 0.0
+        if left < amount:
+            no_entry[sym] += (f"not enough USDT in Earn ({left if earn else '?'} < {amount})",)
             continue
+        redeeming_usdt += amount
+        committed_usdt += min(max(free, 0.0), want)
+        buffer_kept = True
         link = link_id(cycle_id, "R", sym)
         actions.append(Action("EARN_REDEEM_FOR_ENTRY", sym, d.reason, usdt=amount, coin="USDT",
                               order_link_id=link))
         updates[sym] = replace(sb, status=REDEEMING, redeem_link=link, redeem_started_ms=now,
                                redeem_amount=amount)
 
-    # ---- 6. idle USDT back to Earn ------------------------------------------------------------
+    # ---- 6. the buffer, and idle USDT back to Earn ------------------------------------------------------------
     final = {s: updates.get(s, book.get(s, SymbolBook())) for s in set(book) | set(updates)}
     busy = any(a.kind != "EARN_RETURN" for a in actions)
     waiting = any(b.status == REDEEMING for b in final.values())
+    is_open = any(b.status == OPEN for b in final.values())
+    if acct is not None and earn is not None and is_open and not mismatch and not earn.unfinished \
+            and not any(a.kind in ("EXIT", "ENTER") for a in actions):
+        equity = acct.balance("USDT").equity
+        if equity < buffer * BUFFER_REFILL_BELOW:
+            amount = _floor_to(min(_ceil_to(_diff(buffer, equity), 0.01),
+                                   earn.staked - redeeming_usdt), 0.01)
+            alerts.append(f"BUFFER_LOW: USDT equity {equity:.2f} < {BUFFER_REFILL_BELOW:.0%} of the "
+                          f"{buffer} buffer; " + (f"{amount} USDT from Easy Earn" if amount >= 1 else
+                                                  "nothing left in Easy Earn to refill it"))
+            if amount >= EARN_RETURN_MIN_USD:
+                actions.append(Action("EARN_REDEEM_FOR_MARGIN", None, "margin buffer low",
+                                      usdt=amount, coin="USDT"))
+                busy = True
     if acct is not None and earn is not None and not busy and not waiting and not earn.unfinished \
             and acct.balance("USDT").borrow == 0 and not mismatch and not adopted:
         any_open = any(b.status == OPEN for b in final.values()) or any(
@@ -495,14 +535,6 @@ def layer_a_apr(earn, cfg: Mapping, sym: str, idle_usdt: float,
     if room is not None:
         cost = min(cost, max(room, 0.0))
     return earn.slice_apr(total - cost, total)
-
-
-def _required(cost: float, open_notional: float, buffer: float, slack: bool = True) -> float:
-    """USDT the UTA must hold for this entry: the spot cost (plus the slack
-    when redeeming), and the buffer if it is the first position (the buffer
-    is account-wide)."""
-    return cost * (1 + (ENTRY_PRICE_SLACK if slack else 0.0)) + (buffer if open_notional == 0
-                                                                 else 0.0)
 
 
 def _entry_size(m, cfg: Mapping, fee: float, dust: float = 0.0

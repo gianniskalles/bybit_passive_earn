@@ -45,6 +45,20 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket, "create_connection", _refuse)
 
 
+GOOD_KEY = {"readOnly": 0, "ips": ["203.0.113.7"], "isMaster": False,
+            "permissions": {"ContractTrade": ["Order", "Position"], "Spot": ["SpotTrade"],
+                            "Wallet": [], "Earn": ["Earn"]}}
+
+
+@pytest.fixture(autouse=True)
+def good_api_key(monkeypatch):
+    """Test clients that say nothing about their API key have a sound one."""
+    from carry import keycheck
+    real = keycheck.fetch
+    monkeypatch.setattr(keycheck, "fetch", lambda c: real(c)
+                        if hasattr(c, "get_api_key_info") else dict(GOOD_KEY))
+
+
 @pytest.fixture(autouse=True)
 def isolated_paths(tmp_path, monkeypatch):
     """Point every configurable path into tmp_path and scrub credentials."""

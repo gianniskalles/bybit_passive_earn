@@ -23,6 +23,8 @@ Secrets are never printed: only sha256 fingerprints (first 12 hex chars).
                           SECRET (optional under DRY_RUN, never copied from the
                           shared .env, never the yield rotation's key); the
                           yield rotation's Bybit keys are not required
+  carry-key               the carry's API key: IP bound, not expiring, cannot
+                          move funds (read only)
   carry-dry-run-on        config/carry.yaml says DRY_RUN: true (boolean)
   carry-exposure          the carry holds nothing (exchange, paper account,
                           book) -> 0; holds something or cannot be read -> 1
@@ -375,6 +377,22 @@ def cmd_has_bot_token(args: List[str]) -> int:
 # carry                                                                         #
 # --------------------------------------------------------------------------- #
 
+def cmd_carry_key(args: List[str]) -> int:
+    """The carry's API key: bound IP, expiry, no withdraw/transfer."""
+    import time
+    from carry import keycheck
+    client = _carry_client(settings.load_env())
+    if client is None:
+        print(f"ERROR: {CARRY_KEY}/{CARRY_SECRET} not set")
+        return 1
+    problems, line = keycheck.check(client, int(time.time() * 1000))
+    print(f"carry API key: {line}")
+    for x in problems:
+        print(f"  PROBLEM: {x}")
+    print("FAIL" if problems else "OK")
+    return 1 if problems else 0
+
+
 def cmd_carry_dry_run_on(args: List[str]) -> int:
     path = settings.carry_config_file()
     try:
@@ -495,6 +513,7 @@ COMMANDS = {
     "regression-ok": cmd_regression_ok,
     "has-bot-token": cmd_has_bot_token,
     "carry-dry-run-on": cmd_carry_dry_run_on,
+    "carry-key": cmd_carry_key,
     "carry-exposure": cmd_carry_exposure,
     "carry-reset-book-if-invalid": cmd_carry_reset_book_if_invalid,
     "carry-reset-state-if-invalid": cmd_carry_reset_state_if_invalid,

@@ -30,10 +30,18 @@ from carry.snapshot import Snapshot
 
 DAY_MS = 86_400_000
 UNDERPERFORMANCE_DAYS = 14
+# The cycle runs on the settlement second, before Bybit has written it down:
+# settlements are looked for this far back and booked once.
+FUNDING_OVERLAP_MS = DAY_MS
 
 
 def expected_funding(snap: Snapshot, book: Mapping[str, SymbolBook],
-                     last_ms: Optional[int]) -> List[Dict]:
+                     last_ms: Optional[int],
+                     booked: Optional[Iterable[Mapping]] = None) -> List[Dict]:
+    """booked: the ledger's recent rows (live). A settlement that reached the
+    funding history late is then still found, once."""
+    done = {(r.get("symbol"), r.get("ts_ms")) for r in booked or ()
+            if r.get("type") == "expected_funding"}
     out: List[Dict] = []
     if last_ms is None:
         return out
@@ -41,8 +49,11 @@ def expected_funding(snap: Snapshot, book: Mapping[str, SymbolBook],
         m = snap.markets.get(sym)
         if sb.status != OPEN or sb.perp_qty <= 0 or m is None:
             continue
+        since = last_ms
+        if booked is not None and sb.entered_ms is not None:
+            since = max(sb.entered_ms, min(last_ms, snap.taken_ms - FUNDING_OVERLAP_MS))
         for ts, rate in m.settled:
-            if last_ms < ts <= snap.taken_ms:
+            if since < ts <= snap.taken_ms and (sym, ts) not in done:
                 out.append({"type": "expected_funding", "symbol": sym, "ts_ms": ts, "rate": rate,
                             "qty": sb.perp_qty, "mark": m.mark_price,
                             "amount": sb.perp_qty * m.mark_price * rate})
