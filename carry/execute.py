@@ -550,12 +550,16 @@ class _Run:
             return
         req = place_order_request(order_type, self.cfg["ACCOUNT_TYPE"], "USDT",
                                   self.snap.earn.product_id, f"{a.usdt:.2f}", link)
+        outcome, filled, error = "sent", a.usdt, None
         try:
             self.x.place_earn(req)
         except BybitAPIError as e:
             self.alerts.append(f"EARN_ORDER_FAILED: {a.kind} {link}: {e}")
+            # Nothing moved: the ledger and Telegram must not count it.
+            outcome, filled, error = "failed", 0.0, str(e)
         self.orders.append({"ts_ms": self.now, "action": a.kind, "symbol": a.symbol, "leg": "earn",
-                            "request": dict(req["body"]), "outcome": "sent", "filled": a.usdt})
+                            "request": dict(req["body"]), "outcome": outcome, "filled": filled,
+                            "error": error})
 
 
 def resolve_pending(book: Mapping[str, SymbolBook], exchange) -> Tuple[Dict[str, SymbolBook],
