@@ -466,24 +466,28 @@ def plan_cycle(snap: Snapshot, cfg: Mapping, risk_state: str, book: Mapping[str,
         updates[sym] = replace(sb, status=REDEEMING, redeem_link=link, redeem_started_ms=now,
                                redeem_amount=amount)
 
-    # ---- 6. the buffer, and idle USDT back to Earn ------------------------------------------------------------
+    # ---- 6. the buffer, and idle USDT back to Earn ------------------------------------------
     final = {s: updates.get(s, book.get(s, SymbolBook())) for s in set(book) | set(updates)}
     busy = any(a.kind != "EARN_RETURN" for a in actions)
     waiting = any(b.status == REDEEMING for b in final.values())
     is_open = any(b.status == OPEN for b in final.values())
-    if acct is not None and earn is not None and is_open and not mismatch and not earn.unfinished \
+    if acct is not None and earn is not None and is_open and not mismatch \
             and not any(a.kind in ("EXIT", "ENTER") for a in actions):
         equity = acct.balance("USDT").equity
         if equity < buffer * BUFFER_REFILL_BELOW:
             amount = _floor_to(min(_ceil_to(_diff(buffer, equity), 0.01),
                                    earn.staked - redeeming_usdt), 0.01)
-            alerts.append(f"BUFFER_LOW: USDT equity {equity:.2f} < {BUFFER_REFILL_BELOW:.0%} of the "
-                          f"{buffer} buffer; " + (f"{amount} USDT from Easy Earn" if amount >= 1 else
-                                                  "nothing left in Easy Earn to refill it"))
-            if amount >= EARN_RETURN_MIN_USD:
+            if earn.unfinished:                     # reported until the buffer is back
+                how = "an Easy Earn order is under way"
+            elif amount < EARN_RETURN_MIN_USD:
+                how = "nothing left in Easy Earn to refill it"
+            else:
+                how = f"{amount} USDT from Easy Earn"
                 actions.append(Action("EARN_REDEEM_FOR_MARGIN", None, "margin buffer low",
                                       usdt=amount, coin="USDT"))
                 busy = True
+            alerts.append(f"BUFFER_LOW: USDT equity {equity:.2f} < {BUFFER_REFILL_BELOW:.0%} of the "
+                          f"{buffer} buffer; {how}")
     if acct is not None and earn is not None and not busy and not waiting and not earn.unfinished \
             and acct.balance("USDT").borrow == 0 and not mismatch and not adopted:
         any_open = any(b.status == OPEN for b in final.values()) or any(

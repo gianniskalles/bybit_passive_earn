@@ -1,9 +1,10 @@
 """carry/keycheck.py — is the carry's own API key fit for real money?
 
 GET /v5/user/query-api describes the key that signs the call. A key without a
-bound IP expires after 90 days (and works from anywhere); one that can
-withdraw or transfer could move the funds. `/live enable` and the CLI refuse
-such a key; the daily summary and `preflight carry-key` report it.
+bound IP expires after 90 days (and works from anywhere); so does a bound one
+after the account's password was changed. One that can withdraw or transfer
+could move the funds. `/live enable` and the CLI refuse such a key; the daily
+summary and `preflight carry-key` report it.
 
 The shape is Bybit's documentation, not yet a recorded answer: whatever
 cannot be read is a problem, never "fine".
@@ -13,7 +14,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Dict, List, Mapping, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 EXPIRY_WARN_DAYS = 14
 MOVES_FUNDS = ("Withdraw", "AccountTransfer", "SubMemberTransfer")
@@ -49,18 +50,28 @@ def inspect(info: Mapping, now_ms: int) -> Tuple[List[str], str]:
     line = f"IP bound to {len(ips)} address(es)" if bound else "NO IP bound"
     if not bound:
         p.append("API key has no bound IP: it works from anywhere and expires after 90 days")
-        try:
-            end = datetime.fromisoformat(str(info["expiredAt"]).replace("Z", "+00:00"))
-            if end.tzinfo is None:
-                end = end.replace(tzinfo=timezone.utc)
-            days = int((end.timestamp() * 1000 - now_ms) // 86_400_000)
-            line += f", expires {end:%Y-%m-%d} ({days} days)"
-            if days <= EXPIRY_WARN_DAYS:
-                p.append(f"API key expires in {days} days ({end:%Y-%m-%d})")
-        except (KeyError, ValueError):
-            line += ", expiry unreadable"
-            p.append("API key expiry unreadable")
+    end = _expiry(info)
+    if end is not None:
+        days = int((end.timestamp() * 1000 - now_ms) // 86_400_000)
+        line += f", expires {end:%Y-%m-%d} ({days} days)"
+        if days <= EXPIRY_WARN_DAYS:
+            p.append(f"API key expires in {days} days ({end:%Y-%m-%d})")
+    elif not bound:                         # it does expire: when is unknown
+        line += ", expiry unreadable"
+        p.append("API key expiry unreadable")
     return p, line
+
+
+def _expiry(info: Mapping) -> Optional[datetime]:
+    """None = no date given. Bybit answers 1970-01-01 (and deadlineDay -2) for
+    a key that never expires."""
+    try:
+        end = datetime.fromisoformat(str(info["expiredAt"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError):
+        return None
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    return end if end.year > 1970 else None
 
 
 def check(client, now_ms: int) -> Tuple[List[str], str]:

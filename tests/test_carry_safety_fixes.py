@@ -481,3 +481,89 @@ def test_preflight_carry_key(isolated_paths, monkeypatch, capsys):
     assert preflight.main(["carry-key"]) == 0
     monkeypatch.setattr(keycheck, "fetch", lambda c: {**GOOD, "ips": []})
     assert preflight.main(["carry-key"]) == 1 and "PROBLEM" in capsys.readouterr().out
+
+
+# --- second reading of the review (23/12) ---------------------------------------------------- #
+
+def test_a_bound_key_that_still_expires_is_reported():
+    """Bybit: the expiry also applies to a key with a bound IP after the
+    account's password was changed; -2 / 1970 means it never expires."""
+    from datetime import datetime, timedelta, timezone
+    never = {**GOOD, "deadlineDay": -2, "expiredAt": "1970-01-01T00:00:00Z"}
+    assert keycheck.inspect(never, NOW) == ([], "IP bound to 1 address(es)")
+    at = datetime.fromtimestamp(NOW / 1000, timezone.utc)
+    p, line = keycheck.inspect({**GOOD, "expiredAt": (at + timedelta(days=5, hours=1)).isoformat()}, NOW)
+    assert "(5 days)" in line and p == [f"API key expires in 5 days ({at + timedelta(days=5, hours=1):%Y-%m-%d})"]
+    p, line = keycheck.inspect({**GOOD, "expiredAt": (at + timedelta(days=60)).isoformat()}, NOW)
+    assert p == [] and "(60 days)" in line
+
+
+def test_an_unbound_key_without_an_expiry_date_is_a_problem():
+    assert "expiry unreadable" in problems(ips=["*"], expiredAt="1970-01-01T00:00:00Z")
+
+
+@pytest.mark.parametrize("damage", [b"\xff\xfe\x00garbage\n", b"5\n"])
+def test_a_damaged_ledger_never_stops_an_exit(sim, damage):
+    """The ledger is read before the orders (to book late settlements once):
+    a file the disk or a crash damaged must not cost the exit."""
+    import risk_state
+    sim.cycle()
+    assert sim.book().status == "OPEN"
+    [f] = ledger.home(sim.log_dir, False).glob("ledger/*.jsonl")
+    f.write_bytes(f.read_bytes() + damage)
+    sim.renew = lambda: risk_state.write(
+        settings.carry_risk_state_file(), KEY, "UNWIND", "test", risk_state.SOURCE_OPERATOR,
+        ts_ms=sim.clock_ms, profile=risk_state.CARRY_PROFILE)
+    rec, _ = sim.cycle()
+    assert not sim.venue.s.shorts.get(ETH) and sim.book().status == "FLAT"
+    assert not any(a.startswith("CYCLE_CRASH") for a in rec["alerts"])
+
+
+def test_an_unreadable_ledger_never_stops_an_exit(sim, monkeypatch):
+    import risk_state
+
+    def denied(*a, **k):
+        raise PermissionError(13, "Permission denied")
+    sim.cycle()
+    monkeypatch.setattr(ledger, "read", denied)
+    sim.renew = lambda: risk_state.write(
+        settings.carry_risk_state_file(), KEY, "UNWIND", "test", risk_state.SOURCE_OPERATOR,
+        ts_ms=sim.clock_ms, profile=risk_state.CARRY_PROFILE)
+    rec, _ = sim.cycle()
+    assert not sim.venue.s.shorts.get(ETH) and sim.book().status == "FLAT"
+    assert any(a.startswith("LEDGER_UNREADABLE") for a in rec["alerts"])
+
+
+def test_without_the_ledger_a_settlement_is_never_booked_twice():
+    """booked=None (ledger unreadable): no overlap, only what is new."""
+    log = Log(NOW)
+    log.now = NOW + 300_000
+    assert rcc.realized_funding_live(log, NOW + 1_000, log.now, None) == []
+    assert len(rcc.realized_funding_live(log, NOW - 1_000, log.now, None)) == 1
+
+
+# --- the margin buffer on Telegram ----------------------------------------------------------- #
+
+def test_a_low_buffer_stays_reported_while_the_refill_is_under_way():
+    from carry_builders import redeem_order
+    snap = with_equity(open_snap(), 2.0)
+    got, p = acts(replace(snap, earn=earn(orders=(redeem_order("cy-x"),))))
+    assert got == [] and any("BUFFER_LOW" in a and "under way" in a for a in p.alerts)
+
+
+def test_telegram_announces_a_low_buffer_once_and_again_when_earn_is_empty(tmp_path):
+    from notify import Notifier
+    sent = []
+    n = Notifier({"TELEGRAM_BOT_TOKEN": "t", "ALERT_TELEGRAM_CHAT_ID": "1"},
+                 sender=lambda *a: sent.append(a[2]) or True, state_file=tmp_path / "n")
+
+    def cycle(*alerts):
+        rcc.notify_cycle({"cycle_id": "c", "alerts": list(alerts), "risk_state": "NORMAL",
+                          "dry_run": False, "orders": []}, n)
+        return len(sent)
+    low = "BUFFER_LOW: USDT equity 5.00 < 50% of the 20 buffer; 15.0 USDT from Easy Earn"
+    empty = "BUFFER_LOW: USDT equity 1.00 < 50% of the 20 buffer; nothing left in Easy Earn to refill it"
+    assert [cycle(), cycle(low), cycle(low), cycle(empty), cycle(empty), cycle(), cycle()] == \
+        [0, 1, 1, 2, 2, 3, 3]
+    assert "15.0 USDT from Easy Earn" in sent[0] and "nothing left" in sent[1]
+    assert sent[2].startswith("✅")

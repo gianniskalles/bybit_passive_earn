@@ -236,7 +236,8 @@ tail -n 1 /opt/hermes/logs/carry/$(date -u +%F).jsonl | $PY -m json.tool | head 
    - IP restriction: **μόνο η IP του VPS**.
    - Δεν είναι το κλειδί του yield rotation (κεντρικός λογαριασμός).
    - **Χωρίς δεσμευμένη IP το κλειδί λήγει σε 90 ημέρες** και δουλεύει από
-     οπουδήποτε. Έλεγχος (μόνο ανάγνωση, ο Hermes):
+     οπουδήποτε. Λήγει και με δεσμευμένη IP, αν αλλάξει ο κωδικός του
+     λογαριασμού. Έλεγχος (μόνο ανάγνωση, ο Hermes):
      `sudo -u hermes env HOME=/opt/hermes $PY $REPO/deploy/preflight.py carry-key`
      → `OK`. Το ίδιο ελέγχουν η ημερήσια σύνοψη (ξεχωριστό μήνυμα 🔑 αν κάτι
      δεν πάει καλά) και το `/live enable`, που τότε αρνείται.

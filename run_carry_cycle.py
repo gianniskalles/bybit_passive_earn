@@ -36,7 +36,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import risk_state
 import settings
@@ -104,16 +104,18 @@ def public_tiers(client) -> Tuple[Optional[tuple], Optional[str]]:
 
 
 def realized_funding_live(client, last_ms: Optional[int], now_ms: int,
-                          booked=()) -> List[Dict]:
+                          booked: Optional[Iterable[Dict]] = ()) -> List[Dict]:
     """Funding from the transaction log (type SETTLEMENT, `change` > 0 =
     received; §12). Read with risk.FUNDING_OVERLAP_MS of overlap, minus what
     the ledger (booked) already has: a settlement Bybit wrote late, or a read
-    that failed, is found by a later cycle. Bybit answers 7 days at most."""
+    that failed, is found by a later cycle. booked None (ledger unreadable) =
+    no overlap: nothing is booked twice. Bybit answers 7 days at most."""
     if last_ms is None:
         return []
-    start = max(min(last_ms + 1, now_ms - risk.FUNDING_OVERLAP_MS),
-                now_ms - 7 * risk.DAY_MS + 60_000)
-    done = {(r.get("symbol"), r.get("ts_ms")) for r in booked if r.get("type") == "funding"}
+    start = last_ms + 1 if booked is None else min(last_ms + 1,
+                                                   now_ms - risk.FUNDING_OVERLAP_MS)
+    start = max(start, now_ms - 7 * risk.DAY_MS + 60_000)
+    done = {(r.get("symbol"), r.get("ts_ms")) for r in booked or () if r.get("type") == "funding"}
     rows = client.get_transaction_log(start, now_ms, "USDT", type_="SETTLEMENT")
     found = [{"type": "funding", "symbol": r.get("symbol"), "ts_ms": int(r.get("transactionTime")
                                                                       or now_ms),
@@ -269,8 +271,12 @@ def _cycle(cfg, env, client, config_error, now, cycle_id, rec, alerts, snapshot_
     last_ms = cycle_state.get("last_ms")
     events: List[Dict] = []
     led_dir = ledger.home(log_dir, dry)
-    booked = None if dry else ledger.read(
-        led_dir, since_ms=now - 7 * risk.DAY_MS)
+    booked = None
+    if not dry:                         # before the orders: it must never cost an exit
+        try:
+            booked = ledger.read(led_dir, since_ms=now - 7 * risk.DAY_MS)
+        except OSError as e:
+            alerts.append(f"LEDGER_UNREADABLE: {led_dir}: {e}")
 
     # ---- exchange + snapshot ---------------------------------------------------------
     if dry:
@@ -423,6 +429,12 @@ def notify_cycle(rec: Dict, notifier) -> None:
                                  if a.startswith("ACCOUNT_UNREADABLE"))[:1200],
                      resolved_text=f"✅ {name}: the account is readable again",
                      confirm=1 if at_once else STATE_CONFIRM_CYCLES)
+    # The margin buffer: at once, and again when Easy Earn cannot refill it.
+    low = next((a for a in rec.get("alerts", []) if a.startswith("BUFFER_LOW")), None)
+    notifier.observe("carry_buffer",
+                     None if low is None else
+                     "BUFFER_LOW EMPTY" if "nothing left" in low else "BUFFER_LOW",
+                     f"⚠️ {name} {low}", resolved_text=f"✅ {name}: the margin buffer is back (or the position closed)")
     state = rec.get("risk_state")
     notifier.observe("carry_risk_state", None if state == "NORMAL" else state,
                      f"⚠️ {name} RISK STATE {state}: no new positions",
